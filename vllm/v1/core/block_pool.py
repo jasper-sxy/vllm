@@ -13,6 +13,7 @@ from vllm.distributed.kv_events import (
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+from vllm.v1.core.kv_event_log import get_event_log, short_hash
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
@@ -194,10 +195,20 @@ class BlockPool:
         self.enable_kv_cache_events = enable_kv_cache_events
         self.kv_event_queue: list[KVCacheEvent] = []
 
+        # HPML: optional block event log (env KV_EVENT_LOG); None when off.
+        self.evlog = get_event_log() if medium == MEDIUM_GPU else None
+        if self.evlog is not None:
+            logger.info("KV event log enabled: %s", self.evlog.path)
+
         self.metrics_collector = metrics_collector
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+
+    def _evlog_pos(self, block: KVCacheBlock) -> int:
+        """Chain position of a cached block (0 = first block), or -1."""
+        n = block.block_hash_num_tokens
+        return -1 if n is None else n // self.hash_block_size - 1
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -301,6 +312,14 @@ class BlockPool:
                 blk,
                 num_tokens=num_hash_tokens,
             )
+            if self.evlog is not None:
+                self.evlog.req = request.request_id
+                self.evlog.emit(
+                    "C",
+                    blk.block_id,
+                    num_hash_tokens // block_size - 1,
+                    short_hash(block_hash_with_group_id),
+                )
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
 
@@ -737,6 +756,9 @@ class BlockPool:
                 block.ref_cnt += 1
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
+        if self.evlog is not None:
+            for block in ret:
+                self.evlog.emit("A", block.block_id, -1, "-")
         return ret
 
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:
@@ -781,6 +803,13 @@ class BlockPool:
         if self.metrics_collector:
             self.metrics_collector.on_block_evicted(block)
 
+        if self.evlog is not None and block.block_hash is not None:
+            self.evlog.emit(
+                "E",
+                block.block_id,
+                self._evlog_pos(block),
+                short_hash(block.block_hash),
+            )
         evicted_hashes = self._remove_cached_block_hashes(block)
         if not evicted_hashes:
             # The block doesn't have hash, eviction is not needed
@@ -801,6 +830,14 @@ class BlockPool:
         for block in blocks:
             if block.is_null:
                 continue
+            if self.evlog is not None:
+                self.evlog.emit(
+                    "H",
+                    block.block_id,
+                    self._evlog_pos(block),
+                    short_hash(block.block_hash),
+                    "free" if block.ref_cnt == 0 else "shared",
+                )
             # ref_cnt=0 means this block is in the free list (i.e. eviction
             # candidate), so remove it.
             if block.ref_cnt == 0:
@@ -845,6 +882,17 @@ class BlockPool:
         self.free_block_queue.prepend_n(blocks_to_evict_first)
         # Blocks to reuse last are appended to the end of the free queue.
         self.free_block_queue.append_n(blocks_to_evict_last)
+        if self.evlog is not None:
+            for block in blocks_to_evict_first:
+                self.evlog.emit("F", block.block_id, -1, "-", "head")
+            for block in blocks_to_evict_last:
+                self.evlog.emit(
+                    "F",
+                    block.block_id,
+                    self._evlog_pos(block),
+                    short_hash(block.block_hash),
+                    "tail",
+                )
         for pool, blocks in other_pools.items():
             pool.free_blocks(blocks)
 
@@ -903,6 +951,8 @@ class BlockPool:
             self.metrics_collector.reset()
 
         logger.info("Successfully reset prefix cache")
+        if self.evlog is not None:
+            self.evlog.emit("R", -1, -1, "-")
 
         if self.enable_kv_cache_events:
             self.kv_event_queue.append(AllBlocksCleared())

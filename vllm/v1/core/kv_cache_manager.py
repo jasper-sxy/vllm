@@ -253,6 +253,13 @@ class KVCacheManager:
         return self.enable_caching and not request.skip_reading_prefix_cache
 
     def record_prefix_cache_stats(self, request: Request, num_hits: int) -> None:
+        evlog = self.block_pool.evlog
+        if evlog is not None and self.prefix_cache_lookup_enabled(request):
+            evlog.req = request.request_id
+            preempted = int(request.num_preemptions > 0)
+            evlog.emit(
+                "Q", -1, -1, "-", f"{request.num_tokens},{num_hits},{preempted}"
+            )
         # Don't count a request that skipped the cache lookup.
         if not self.log_stats or not self.prefix_cache_lookup_enabled(request):
             return
@@ -477,6 +484,8 @@ class KVCacheManager:
             A list of new allocated blocks.
 
         """
+        if self.block_pool.evlog is not None:
+            self.block_pool.evlog.req = request.request_id
         # A step may need no slots of its own while still adopting computed
         # tokens: an async KV load, or a chunk that ends inside the replayed
         # range of a hit (SWA bounded replay).
@@ -635,6 +644,8 @@ class KVCacheManager:
             request: The request to free the blocks.
 
         """
+        if self.block_pool.evlog is not None:
+            self.block_pool.evlog.req = request.request_id
         self.coordinator.free(request.request_id)
 
     def remove_skipped_blocks(
