@@ -257,9 +257,7 @@ class KVCacheManager:
         if evlog is not None and self.prefix_cache_lookup_enabled(request):
             evlog.req = request.request_id
             preempted = int(request.num_preemptions > 0)
-            evlog.emit(
-                "Q", -1, -1, "-", f"{request.num_tokens},{num_hits},{preempted}"
-            )
+            evlog.emit("Q", -1, -1, "-", f"{request.num_tokens},{num_hits},{preempted}")
         # Don't count a request that skipped the cache lookup.
         if not self.log_stats or not self.prefix_cache_lookup_enabled(request):
             return
@@ -596,15 +594,30 @@ class KVCacheManager:
             # Cannot allocate new blocks
             return None
 
-        # HPML: tell the eviction policy about an admission (it will succeed
-        # from here on), before the hit blocks are touched.
+        # HPML: an admission (it will succeed from here on), before the hit
+        # blocks are touched: event log line D and the eviction policy hook,
+        # with the same timestamp.
         policy = self.block_pool.evict_policy
+        evlog = self.block_pool.evlog
         if (
-            policy is not None
+            (policy is not None or evlog is not None)
             and request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
             and self.prefix_cache_lookup_enabled(request)
         ):
-            policy.on_admit(request, num_new_computed_tokens)
+            if evlog is not None:
+                now = evlog.now()
+                evlog.emit(
+                    "D",
+                    -1,
+                    -1,
+                    "-",
+                    f"{request.num_tokens},{num_new_computed_tokens}",
+                    t=now,
+                )
+            if policy is not None:
+                if evlog is None:
+                    now = policy.clock()
+                policy.on_admit(request, num_new_computed_tokens, now)
 
         if (
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
@@ -656,14 +669,25 @@ class KVCacheManager:
         """
         if self.block_pool.evlog is not None:
             self.block_pool.evlog.req = request.request_id
+            # HPML: a release can free no block at all (all still shared), so
+            # it gets its own line.
+            self.block_pool.evlog.emit("X", -1, -1, "-")
         self.coordinator.free(request.request_id)
         if self.block_pool.evict_policy is not None:
             self.block_pool.evict_policy.on_leave(request)
 
     def on_request_arrival(self, request: Request) -> None:
-        """HPML: a new request entered the waiting queue (for the policy)."""
+        """HPML: a new request entered the waiting queue: event log line W and
+        the eviction policy hook."""
+        if not self.prefix_cache_lookup_enabled(request):
+            return
+        evlog = self.block_pool.evlog
+        if evlog is not None:
+            prev, evlog.req = evlog.req, request.request_id
+            evlog.emit("W", -1, -1, "-", str(request.num_tokens))
+            evlog.req = prev
         policy = self.block_pool.evict_policy
-        if policy is not None and self.prefix_cache_lookup_enabled(request):
+        if policy is not None:
             policy.on_arrive(request)
 
     def remove_skipped_blocks(

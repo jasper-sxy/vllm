@@ -73,6 +73,15 @@ class BlockHashToBlockMap:
             self._unexpected_blocks_type(blocks)
         return None
 
+    def get_all_blocks(self, key: BlockHashWithGroupId) -> list[KVCacheBlock]:
+        """All blocks with the given key, in insertion order (HPML)."""
+        blocks = self._cache.get(key)
+        if blocks is None:
+            return []
+        if isinstance(blocks, KVCacheBlock):
+            return [blocks]
+        return list(blocks.values())
+
     def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
         """Checks whether the key maps to the given block ID."""
         blocks = self._cache.get(key)
@@ -206,6 +215,11 @@ class BlockPool:
         self.evlog = get_event_log() if medium == MEDIUM_GPU else None
         if self.evlog is not None:
             logger.info("KV event log enabled: %s", self.evlog.path)
+        if self.evict_policy is not None:
+            self.evict_policy.attach(self)
+            if self.evlog is not None:
+                # the policy's times are then exactly the log's times
+                self.evict_policy.clock = self.evlog.now
 
         self.metrics_collector = metrics_collector
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
@@ -292,6 +306,11 @@ class BlockPool:
         new_hashes: list[ExternalBlockHash] | None = (
             [] if self.enable_kv_cache_events else None
         )
+        # HPML: one timestamp for the C lines and the policy hook of this call
+        ev_t = self.evlog.now() if self.evlog is not None else None
+        pol_t = 0.0
+        if self.evict_policy is not None:
+            pol_t = ev_t if ev_t is not None else self.evict_policy.clock()
         for i, blk in enumerate(new_full_blocks):
             # Some blocks may be null or masked out when enabling sparse attention
             # like sliding window attention, or Mamba models with prefix-caching
@@ -326,9 +345,10 @@ class BlockPool:
                     blk.block_id,
                     num_hash_tokens // block_size - 1,
                     short_hash(block_hash_with_group_id),
+                    t=ev_t,
                 )
             if self.evict_policy is not None:
-                self.evict_policy.on_register(blk)
+                self.evict_policy.on_register(blk, pol_t)
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
 

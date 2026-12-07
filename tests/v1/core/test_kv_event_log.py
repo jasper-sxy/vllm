@@ -8,7 +8,11 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_event_log
 from vllm.v1.core.kv_cache_utils import init_none_hash
 
-from tests.v1.core.test_prefix_caching import make_kv_cache_config, make_kv_cache_manager, make_request
+from tests.v1.core.test_prefix_caching import (
+    make_kv_cache_config,
+    make_kv_cache_manager,
+    make_request,
+)
 
 
 def read_events(path):
@@ -86,14 +90,22 @@ def test_event_log_follows_test_evict(manager):
 
     # Registration: only full blocks get a hash, with their chain position.
     assert [(b, p) for b, p, _ in pick(ev, "C", "0")] == [
-        (1, 0), (2, 1), (3, 2), (4, 3), (5, 4)
+        (1, 0),
+        (2, 1),
+        (3, 2),
+        (4, 3),
+        (5, 4),
     ]
     assert [(b, p) for b, p, _ in pick(ev, "C", "1")] == [(7, 0), (8, 1), (9, 2)]
 
     # Free: partial block 6 goes to the head, cached blocks to the tail.
     assert pick(ev, "F", "0") == [
-        (6, -1, "head"), (5, 4, "tail"), (4, 3, "tail"),
-        (3, 2, "tail"), (2, 1, "tail"), (1, 0, "tail"),
+        (6, -1, "head"),
+        (5, 4, "tail"),
+        (4, 3, "tail"),
+        (3, 2, "tail"),
+        (2, 1, "tail"),
+        (1, 0, "tail"),
     ]
 
     # Hit: req2 reuses blocks 1 and 2 straight from the free queue.
@@ -105,18 +117,25 @@ def test_event_log_follows_test_evict(manager):
 
     # Admission records match what the scheduler reports to /metrics.
     assert [(e["req"], e["extra"]) for e in ev if e["ev"] == "Q"] == [
-        ("0", "87,0,0"), ("1", "48,0,0"), ("2", "35,32,0"), ("3", "48,0,0")
+        ("0", "87,0,0"),
+        ("1", "48,0,0"),
+        ("2", "35,32,0"),
+        ("3", "48,0,0"),
     ]
 
     # Hashes line up: the evicted hash of block 5 is the one registered for it.
-    c5 = [e["hash"] for e in ev if e["ev"] == "C" and e["blk"] == "5" and e["req"] == "0"]
+    c5 = [
+        e["hash"] for e in ev if e["ev"] == "C" and e["blk"] == "5" and e["req"] == "0"
+    ]
     e5 = [e["hash"] for e in ev if e["ev"] == "E" and e["blk"] == "5"]
     assert c5 == e5 and c5[0] != "-"
 
     # After eviction block 5 is rewritten by req3 and registered again,
     # now as position 1 of req3's prompt, with a different hash.
     assert [(b, p) for b, p, _ in pick(ev, "C", "3")] == [(10, 0), (5, 1), (4, 2)]
-    c5_new = [e["hash"] for e in ev if e["ev"] == "C" and e["blk"] == "5" and e["req"] == "3"]
+    c5_new = [
+        e["hash"] for e in ev if e["ev"] == "C" and e["blk"] == "5" and e["req"] == "3"
+    ]
     assert c5_new[0] != c5[0]
 
 
@@ -129,3 +148,43 @@ def test_event_log_off_by_default(monkeypatch):
         hash_block_size=16,
     )
     assert m.block_pool.evlog is None
+
+
+def test_arrival_admission_release_lines_and_background_flush(manager):
+    """Phase 6: W (arrived), D (admission decided, before its hits), X
+    (released, even when no block becomes free), and the file is on disk
+    without an explicit flush or close."""
+    import time
+
+    manager, path = manager
+    prompt = list(range(2 * 16 + 3))
+    a = make_request("a", prompt, 16, sha256)
+    manager.on_request_arrival(a)
+    admit(manager, a, len(prompt))
+    b = make_request("b", prompt, 16, sha256)  # shares a's 2 full blocks
+    manager.on_request_arrival(b)
+    admit(manager, b, 3)
+    manager.free(b)  # its 2 shared blocks stay in use; only its own block frees
+    time.sleep(1.2)  # the background thread flushes every 0.5 s
+    ev = read_events(path)
+    rows = [(e["ev"], e["req"], e["extra"]) for e in ev if e["ev"] in "WDX"]
+    assert rows == [
+        ("W", "a", "35"),
+        ("D", "a", "35,0"),
+        ("W", "b", "35"),
+        ("D", "b", "35,32"),
+        ("X", "b", ""),
+    ]
+    # b's D comes before its hits
+    order = [e["ev"] for e in ev if e["req"] == "b"]
+    assert order.index("D") < order.index("H")
+    # the release of a request whose blocks are all still shared is visible
+    manager.free(a)
+    c = make_request("c", prompt, 16, sha256)
+    admit(manager, c, 3)
+    d = make_request("d", prompt, 16, sha256)
+    admit(manager, d, 3)
+    manager.free(d)  # d only had shared blocks plus its partial one
+    manager.block_pool.evlog.flush()
+    ev = read_events(path)
+    assert [e["ev"] for e in ev if e["req"] == "d"].count("X") == 1

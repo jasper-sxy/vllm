@@ -169,16 +169,24 @@ def test_evict_order_of_test_evict(monkeypatch, policy):
 
 
 def run_workload(manager, seed, steps=600):
-    """Random requests over shared, skewed prefixes, with decode steps, frees
-    and the occasional request that does not fit. Returns a full trace."""
+    """Random requests over shared, skewed prefixes: they arrive, wait in a
+    FIFO queue (head admitted when it fits), decode and finish. Returns a full
+    trace."""
     rng = random.Random(seed)
     docs = [
         [rng.randrange(1, 5000) for _ in range(rng.randint(1, 5) * BS)]
         for _ in range(10)
     ]
     weights = [1.0 / (i + 1) for i in range(len(docs))]
-    running, trace, rid = [], [], 0
+    running, waiting, trace, rid = [], [], [], 0
     for _ in range(steps):
+        if rng.random() < 0.5:  # an arrival
+            doc = rng.choices(docs, weights)[0]
+            prompt = doc + [rng.randrange(1, 5000) for _ in range(rng.randint(0, 40))]
+            req = make_request(str(rid), prompt, BS, sha256)
+            rid += 1
+            manager.on_request_arrival(req)
+            waiting.append(req)
         r = rng.random()
         if running and (r < 0.3 or len(running) > 5):
             req = running.pop(rng.randrange(len(running)))
@@ -198,14 +206,11 @@ def run_workload(manager, seed, steps=600):
                     None if blocks is None else blocks.get_block_ids(),
                 )
             )
-        else:
-            doc = rng.choices(docs, weights)[0]
-            prompt = doc + [rng.randrange(1, 5000) for _ in range(rng.randint(1, 40))]
-            req = make_request(str(rid), prompt, BS, sha256)
-            rid += 1
+        elif waiting:
+            req = waiting[0]
             num_computed, blocks = admit(manager, req)
             if blocks is not None:
-                running.append(req)
+                running.append(waiting.pop(0))
             trace.append(
                 (
                     "admit",
@@ -245,10 +250,10 @@ class Recorder(evict_policy.LRUIface):
     def on_alloc(self, block):
         self.calls.append(("alloc", block.block_id))
 
-    def on_register(self, block):
+    def on_register(self, block, now):
         self.calls.append(("register", block.block_id))
 
-    def on_admit(self, request, num_hit_tokens):
+    def on_admit(self, request, num_hit_tokens, now):
         self.calls.append(("admit", request.request_id, num_hit_tokens))
 
     def on_arrive(self, request):
@@ -312,3 +317,127 @@ def test_hooks(monkeypatch):
     pol.calls.clear()
     assert m.block_pool.reset_prefix_cache()
     assert pol.calls == [("reset",)]
+
+
+# --- Phase 6.2: decayed frequency (df) with queue protection ------------------
+
+
+def df_manager(monkeypatch, num_blocks, half_life="30", queue="1"):
+    monkeypatch.setenv("KV_EVICT_HALF_LIFE", half_life)
+    monkeypatch.setenv("KV_EVICT_QUEUE_PROTECT", queue)
+    return new_manager(monkeypatch, "df", num_blocks=num_blocks)
+
+
+def one_block_prompt(token):
+    """One full block (cacheable, can hit) + one token in a partial block."""
+    return [token] * BS + [token + 1]
+
+
+def run_and_free(manager, rid, prompt):
+    req = make_request(rid, prompt, BS, sha256)
+    manager.on_request_arrival(req)
+    num_computed, blocks = admit(manager, req)
+    assert blocks is not None
+    manager.free(req)
+    return num_computed
+
+
+@pytest.mark.parametrize(
+    "half_life,queue,expect",
+    [
+        ("", "", "df half_life=30s queue_protect=1"),
+        ("10", "0", "df half_life=10s queue_protect=0"),
+        ("inf", "1", "df half_life=infs queue_protect=1"),
+    ],
+)
+def test_df_parameters(monkeypatch, half_life, queue, expect):
+    m = df_manager(monkeypatch, 8, half_life, queue)
+    pol = m.block_pool.evict_policy
+    assert isinstance(pol, evict_policy.DecayedFrequency)
+    assert pol.describe() == expect
+    assert pol.pool is m.block_pool
+
+
+def test_df_rejects_bad_half_life(monkeypatch):
+    with pytest.raises(ValueError, match="HALF_LIFE"):
+        df_manager(monkeypatch, 8, "0")
+
+
+@pytest.mark.parametrize("policy", [None, "df"])
+def test_df_keeps_the_popular_block(monkeypatch, policy):
+    # 4 usable blocks. x is asked for twice, y once; then z needs 3 blocks
+    # (2 empty + 1 eviction); then x is asked for again.
+    if policy is None:
+        m = new_manager(monkeypatch, None, num_blocks=5)
+    else:
+        m = df_manager(monkeypatch, 5)
+    x, y = one_block_prompt(100), one_block_prompt(200)
+    assert run_and_free(m, "x1", x) == 0
+    assert run_and_free(m, "x2", x) == BS
+    assert run_and_free(m, "y1", y) == 0
+    run_and_free(m, "z", [300] * (2 * BS) + [301])
+    hit = run_and_free(m, "x3", x)
+    # LRU evicts x (freed before y); df evicts y (asked for once, x twice)
+    assert hit == (0 if policy is None else BS)
+
+
+@pytest.mark.parametrize("queue", ["1", "0"])
+def test_df_queue_protection(monkeypatch, queue):
+    # a is asked for twice, b once. A request for b arrives and waits while z
+    # takes 3 blocks (2 empty + 1 eviction). Plain df would evict b (lower
+    # count); with queue protection b is spared and a goes instead.
+    m = df_manager(monkeypatch, 5, queue=queue)
+    a, b = one_block_prompt(100), one_block_prompt(200)
+    run_and_free(m, "a1", a)
+    run_and_free(m, "a2", a)
+    run_and_free(m, "b1", b)
+    w = make_request("w", b, BS, sha256)
+    m.on_request_arrival(w)  # waits
+    run_and_free(m, "z", [300] * (2 * BS) + [301])
+    num_computed, _ = admit(m, w)
+    pol = m.block_pool.evict_policy
+    if queue == "1":
+        assert num_computed == BS
+        assert pol.victims_protected == 0
+        assert not pol.pending and not pol.active  # released at admission
+    else:
+        assert num_computed == 0
+
+
+def test_df_protection_released_when_request_leaves(monkeypatch):
+    m = df_manager(monkeypatch, 8)
+    pol = m.block_pool.evict_policy
+    run_and_free(m, "b1", one_block_prompt(200))
+    w = make_request("w", one_block_prompt(200), BS, sha256)
+    m.on_request_arrival(w)
+    assert pol.pending and "w" in pol.active
+    m.free(w)  # aborted while waiting
+    assert not pol.pending and not pol.active
+
+
+def test_df_counts_decay(monkeypatch):
+    m = df_manager(monkeypatch, 8, half_life="10")
+    pol = m.block_pool.evict_policy
+    t = [100.0]
+    pol.clock = lambda: t[0]
+    h = b"h" * 32
+    pol._bump(h, 100.0)
+    pol._bump(h, 110.0)  # one half-life later: 1 * 0.5 + 1
+    assert pol.f[h] == pytest.approx((1.5, 110.0))
+    # comparing keys = comparing counts decayed to the same moment
+    g = b"g" * 32
+    pol._bump(g, 120.0)  # count 1 at t=120; h's count is 0.75 then
+    assert pol._key(g) > pol._key(h)
+
+
+@pytest.mark.parametrize(
+    "half_life,queue", [("2", "1"), ("30", "1"), ("30", "0"), ("inf", "1")]
+)
+@pytest.mark.parametrize("seed", range(3))
+def test_df_random_workload_invariants(monkeypatch, half_life, queue, seed):
+    m = df_manager(monkeypatch, 24, half_life, queue)
+    trace = run_workload(m, seed)  # checks the invariants after every step
+    admits = [t for t in trace if t and t[0] == "admit"]
+    assert any(t[2] > 0 for t in admits)
+    pol = m.block_pool.evict_policy
+    assert len(pol.heap) <= 4 * len(pol.blocks) + 1024 + 1
