@@ -12,6 +12,7 @@ from vllm.distributed.kv_events import (
 )
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
+from vllm.v1.core.evict_policy import EvictionPolicy, make_free_block_queue
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_event_log import get_event_log, short_hash
 from vllm.v1.core.kv_cache_utils import (
@@ -180,7 +181,13 @@ class BlockPool:
         # Free block queue that constructs and manipulates a doubly linked
         # list of free blocks (including eviction candidates when caching is
         # enabled).
-        self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
+        # HPML: KV_EVICT_POLICY may replace the queue with an eviction policy
+        # (GPU pool only). Unset or "lru": the original queue, evict_policy None.
+        self.free_block_queue: FreeKVCacheBlockQueue | EvictionPolicy
+        self.evict_policy: EvictionPolicy | None
+        self.free_block_queue, self.evict_policy = make_free_block_queue(
+            self.blocks, hash_block_size, use_policy=medium == MEDIUM_GPU
+        )
 
         # Cache for block lookup
         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap()
@@ -320,6 +327,8 @@ class BlockPool:
                     num_hash_tokens // block_size - 1,
                     short_hash(block_hash_with_group_id),
                 )
+            if self.evict_policy is not None:
+                self.evict_policy.on_register(blk)
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
 
@@ -759,6 +768,9 @@ class BlockPool:
         if self.evlog is not None:
             for block in ret:
                 self.evlog.emit("A", block.block_id, -1, "-")
+        if self.evict_policy is not None:
+            for block in ret:
+                self.evict_policy.on_alloc(block)
         return ret
 
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:
@@ -843,6 +855,8 @@ class BlockPool:
             if block.ref_cnt == 0:
                 self.free_block_queue.remove(block)
             block.ref_cnt += 1
+            if self.evict_policy is not None:
+                self.evict_policy.on_hit(block)
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
 
@@ -949,6 +963,9 @@ class BlockPool:
 
         if self.metrics_collector:
             self.metrics_collector.reset()
+
+        if self.evict_policy is not None:
+            self.evict_policy.on_reset()
 
         logger.info("Successfully reset prefix cache")
         if self.evlog is not None:

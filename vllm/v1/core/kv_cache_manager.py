@@ -596,6 +596,16 @@ class KVCacheManager:
             # Cannot allocate new blocks
             return None
 
+        # HPML: tell the eviction policy about an admission (it will succeed
+        # from here on), before the hit blocks are touched.
+        policy = self.block_pool.evict_policy
+        if (
+            policy is not None
+            and request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            and self.prefix_cache_lookup_enabled(request)
+        ):
+            policy.on_admit(request, num_new_computed_tokens)
+
         if (
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
@@ -647,6 +657,14 @@ class KVCacheManager:
         if self.block_pool.evlog is not None:
             self.block_pool.evlog.req = request.request_id
         self.coordinator.free(request.request_id)
+        if self.block_pool.evict_policy is not None:
+            self.block_pool.evict_policy.on_leave(request)
+
+    def on_request_arrival(self, request: Request) -> None:
+        """HPML: a new request entered the waiting queue (for the policy)."""
+        policy = self.block_pool.evict_policy
+        if policy is not None and self.prefix_cache_lookup_enabled(request):
+            policy.on_arrive(request)
 
     def remove_skipped_blocks(
         self,
@@ -680,6 +698,8 @@ class KVCacheManager:
             The request's blocks in allocation order.
 
         """
+        if self.block_pool.evict_policy is not None:
+            self.block_pool.evict_policy.on_leave(request)
         return self.coordinator.pop_blocks_for_free(request.request_id)
 
     def evict_blocks(self, block_ids: set[int]) -> None:

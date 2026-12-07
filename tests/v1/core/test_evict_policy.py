@@ -1,0 +1,314 @@
+# SPDX-License-Identifier: Apache-2.0
+# HPML Phase 6.1: the pluggable eviction-policy interface.
+#
+# - KV_EVICT_POLICY unset / "lru": the original FreeKVCacheBlockQueue, no policy.
+# - "lru_iface" (LRU rewritten on the interface) must behave exactly like the
+#   original queue under a random workload: same hits, same blocks, same free
+#   order after every step. That shows the interface and its hooks change
+#   nothing by themselves.
+# - The hooks fire where the interface says they do.
+import random
+
+import pytest
+
+from tests.v1.core.test_prefix_caching import (
+    make_kv_cache_config,
+    make_kv_cache_manager,
+    make_request,
+)
+from vllm.distributed.kv_events import MEDIUM_CPU
+from vllm.utils.hashing import sha256
+from vllm.v1.core import evict_policy
+from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_utils import (
+    FreeKVCacheBlockQueue,
+    KVCacheBlock,
+    init_none_hash,
+)
+from vllm.v1.request import RequestStatus
+
+BS = 16
+
+
+@pytest.fixture(autouse=True)
+def _init_hash():
+    init_none_hash(sha256)
+
+
+def new_manager(monkeypatch, policy, num_blocks=24):
+    if policy is None:
+        monkeypatch.delenv(evict_policy.POLICY_ENV, raising=False)
+    else:
+        monkeypatch.setenv(evict_policy.POLICY_ENV, policy)
+    return make_kv_cache_manager(
+        make_kv_cache_config(BS, num_blocks),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=BS,
+    )
+
+
+def free_ids(manager):
+    return [
+        b.block_id for b in manager.block_pool.free_block_queue.get_all_free_blocks()
+    ]
+
+
+def admit(manager, req):
+    computed, num_computed, _ = manager.get_computed_blocks(req)
+    blocks = manager.allocate_slots(
+        req, req.num_tokens - num_computed, num_computed, computed
+    )
+    if blocks is not None:
+        req.status = RequestStatus.RUNNING
+        req.num_computed_tokens = req.num_tokens
+    return num_computed, blocks
+
+
+def check_invariants(manager):
+    pool = manager.block_pool
+    ids = free_ids(manager)
+    assert len(ids) == len(set(ids)) == pool.get_num_free_blocks()
+    free = set(ids)
+    for b in pool.blocks[1:]:  # block 0 is the null block
+        # a block is free exactly when nobody uses it
+        assert (b.ref_cnt == 0) == (b.block_id in free)
+        if b.block_hash is not None:
+            assert pool.cached_block_hash_to_block.contain(b.block_hash, b.block_id)
+
+
+@pytest.mark.parametrize("value", [None, "", "lru", " LRU "])
+def test_default_is_the_original_queue(monkeypatch, value):
+    m = new_manager(monkeypatch, value)
+    assert type(m.block_pool.free_block_queue) is FreeKVCacheBlockQueue
+    assert m.block_pool.evict_policy is None
+
+
+def test_unknown_policy_is_rejected(monkeypatch):
+    with pytest.raises(ValueError, match="valid"):
+        new_manager(monkeypatch, "nope")
+
+
+def test_cpu_pool_keeps_the_queue(monkeypatch):
+    monkeypatch.setenv(evict_policy.POLICY_ENV, "lru_iface")
+    pool = BlockPool(
+        num_gpu_blocks=8, enable_caching=True, hash_block_size=BS, medium=MEDIUM_CPU
+    )
+    assert type(pool.free_block_queue) is FreeKVCacheBlockQueue
+    assert pool.evict_policy is None
+
+
+def test_lru_iface_is_selected(monkeypatch):
+    m = new_manager(monkeypatch, "lru_iface")
+    assert isinstance(m.block_pool.free_block_queue, evict_policy.LRUIface)
+    assert m.block_pool.evict_policy is m.block_pool.free_block_queue
+    # block 0 became the null block, as with the original queue
+    assert m.block_pool.null_block.block_id == 0
+    assert m.block_pool.get_num_free_blocks() == 23
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_lru_iface_queue_ops_match(seed):
+    """Random queue operations on both structures give the same order."""
+    rng = random.Random(seed)
+    a_blocks = [KVCacheBlock(i) for i in range(40)]
+    b_blocks = [KVCacheBlock(i) for i in range(40)]
+    a = FreeKVCacheBlockQueue(a_blocks)
+    b = evict_policy.LRUIface(b_blocks, BS)
+    used: list[int] = []
+    for _ in range(3000):
+        r = rng.random()
+        free = [x.block_id for x in a.get_all_free_blocks()]
+        if r < 0.35 and free:
+            n = rng.randint(1, min(4, len(free)))
+            got_a = [x.block_id for x in a.popleft_n(n)]
+            got_b = [x.block_id for x in b.popleft_n(n)]
+            assert got_a == got_b
+            used += got_a
+        elif r < 0.5 and free:
+            i = rng.choice(free)
+            a.remove(a_blocks[i])
+            b.remove(b_blocks[i])
+            used.append(i)
+        elif used:
+            rng.shuffle(used)
+            n = rng.randint(1, min(4, len(used)))
+            back, used = used[:n], used[n:]
+            if rng.random() < 0.5:
+                a.append_n([a_blocks[i] for i in back])
+                b.append_n([b_blocks[i] for i in back])
+            else:
+                a.prepend_n([a_blocks[i] for i in back])
+                b.prepend_n([b_blocks[i] for i in back])
+        assert [x.block_id for x in a.get_all_free_blocks()] == [
+            x.block_id for x in b.get_all_free_blocks()
+        ]
+        assert a.num_free_blocks == b.num_free_blocks
+
+
+@pytest.mark.parametrize("policy", [None, "lru_iface"])
+def test_evict_order_of_test_evict(monkeypatch, policy):
+    """The scenario of vLLM's own test_evict, with its expected free order."""
+    m = new_manager(monkeypatch, policy, num_blocks=11)
+    req0 = make_request("0", list(range(5 * 16 + 7)), BS, sha256)
+    _, blocks = admit(m, req0)
+    assert len(blocks.blocks[0]) == 6
+    req1 = make_request("1", list(range(5 * 16 + 7, 5 * 16 + 7 + 3 * 16)), BS, sha256)
+    _, blocks = admit(m, req1)
+    assert len(blocks.blocks[0]) == 3
+    assert m.block_pool.get_num_free_blocks() == 1
+    m.free(req0)
+    assert free_ids(m) == [6, 10, 5, 4, 3, 2, 1]
+    m.free(req1)
+    assert free_ids(m) == [6, 10, 5, 4, 3, 2, 1, 9, 8, 7]
+    req2 = make_request("2", list(range(2 * 16 + 3)), BS, sha256)
+    num_computed, blocks = admit(m, req2)
+    assert num_computed == 2 * 16
+    assert blocks.get_block_ids() == ([6],)
+    assert m.block_pool.get_num_free_blocks() == 7
+
+
+def run_workload(manager, seed, steps=600):
+    """Random requests over shared, skewed prefixes, with decode steps, frees
+    and the occasional request that does not fit. Returns a full trace."""
+    rng = random.Random(seed)
+    docs = [
+        [rng.randrange(1, 5000) for _ in range(rng.randint(1, 5) * BS)]
+        for _ in range(10)
+    ]
+    weights = [1.0 / (i + 1) for i in range(len(docs))]
+    running, trace, rid = [], [], 0
+    for _ in range(steps):
+        r = rng.random()
+        if running and (r < 0.3 or len(running) > 5):
+            req = running.pop(rng.randrange(len(running)))
+            manager.free(req)
+            trace.append(("free", req.request_id))
+        elif running and r < 0.55:
+            req = rng.choice(running)
+            req.append_output_token_ids(rng.randrange(1, 5000))
+            blocks = manager.allocate_slots(req, 1)
+            if blocks is not None:
+                req.num_computed_tokens += 1
+            trace.append(
+                (
+                    "decode",
+                    req.request_id,
+                    blocks is not None,
+                    None if blocks is None else blocks.get_block_ids(),
+                )
+            )
+        else:
+            doc = rng.choices(docs, weights)[0]
+            prompt = doc + [rng.randrange(1, 5000) for _ in range(rng.randint(1, 40))]
+            req = make_request(str(rid), prompt, BS, sha256)
+            rid += 1
+            num_computed, blocks = admit(manager, req)
+            if blocks is not None:
+                running.append(req)
+            trace.append(
+                (
+                    "admit",
+                    req.request_id,
+                    num_computed,
+                    None if blocks is None else manager.get_block_ids(req.request_id),
+                )
+            )
+        trace.append(tuple(free_ids(manager)))
+        check_invariants(manager)
+    return trace
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_lru_iface_matches_the_original(monkeypatch, seed):
+    native = run_workload(new_manager(monkeypatch, None), seed)
+    iface = run_workload(new_manager(monkeypatch, "lru_iface"), seed)
+    for i, (a, b) in enumerate(zip(native, iface)):
+        assert a == b, f"step {i}: {a} != {b}"
+    assert len(native) == len(iface)
+    # the workload really exercised hits, evictions and rejections
+    admits = [t for t in native if t and t[0] == "admit"]
+    assert any(t[2] > 0 for t in admits)
+    assert any(t[3] is None for t in admits)
+
+
+class Recorder(evict_policy.LRUIface):
+    name = "recorder"
+
+    def __init__(self, blocks, hash_block_size):
+        super().__init__(blocks, hash_block_size)
+        self.calls = []
+
+    def on_hit(self, block):
+        self.calls.append(("hit", block.block_id))
+
+    def on_alloc(self, block):
+        self.calls.append(("alloc", block.block_id))
+
+    def on_register(self, block):
+        self.calls.append(("register", block.block_id))
+
+    def on_admit(self, request, num_hit_tokens):
+        self.calls.append(("admit", request.request_id, num_hit_tokens))
+
+    def on_arrive(self, request):
+        self.calls.append(("arrive", request.request_id))
+
+    def on_leave(self, request):
+        self.calls.append(("leave", request.request_id))
+
+    def on_reset(self):
+        self.calls.append(("reset",))
+
+
+def test_hooks(monkeypatch):
+    monkeypatch.setitem(evict_policy.POLICIES, "recorder", Recorder)
+    m = new_manager(monkeypatch, "recorder", num_blocks=11)
+    pol = m.block_pool.evict_policy
+    prompt = list(range(3 * 16 + 5))  # 3 full blocks + 1 partial
+
+    req0 = make_request("0", prompt, BS, sha256)
+    m.on_request_arrival(req0)
+    admit(m, req0)
+    assert pol.calls == [
+        ("arrive", "0"),
+        ("admit", "0", 0),
+        ("alloc", 1),
+        ("alloc", 2),
+        ("alloc", 3),
+        ("alloc", 4),
+        ("register", 1),
+        ("register", 2),
+        ("register", 3),
+    ]
+
+    # decode of a running request: allocation only when a block fills, no admit
+    pol.calls.clear()
+    for t in range(11):
+        req0.append_output_token_ids(7000 + t)
+        assert m.allocate_slots(req0, 1) is not None
+        req0.num_computed_tokens += 1
+    assert pol.calls == [("register", 4)]
+
+    pol.calls.clear()
+    m.free(req0)
+    assert pol.calls == [("leave", "0")]
+
+    # same prompt again: the 3 full blocks hit (they were free)
+    pol.calls.clear()
+    req1 = make_request("1", prompt, BS, sha256)
+    admit(m, req1)
+    assert pol.calls[0] == ("admit", "1", 3 * 16)
+    assert pol.calls[1:4] == [("hit", 1), ("hit", 2), ("hit", 3)]
+    assert [c[0] for c in pol.calls[4:]] == ["alloc"]
+
+    # a request that does not fit: no admit
+    pol.calls.clear()
+    big = make_request("2", list(range(10000, 10000 + 20 * 16)), BS, sha256)
+    assert admit(m, big)[1] is None
+    assert pol.calls == []
+
+    m.free(req1)
+    pol.calls.clear()
+    assert m.block_pool.reset_prefix_cache()
+    assert pol.calls == [("reset",)]
