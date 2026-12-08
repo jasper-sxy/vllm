@@ -14,6 +14,10 @@
 #     df         decayed frequency (LRFU) with queue protection: our method
 #                  KV_EVICT_HALF_LIFE      seconds, default 30; inf = LFU
 #                  KV_EVICT_QUEUE_PROTECT  1 (default) or 0
+#     slru       segmented LRU (our midterm design)
+#                  KV_EVICT_SLRU_FRAC      protected share, default 0.75
+#     s3fifo     S3-FIFO (Yang et al., SOSP'23), adapted to a free-block pool
+#                  KV_EVICT_S3FIFO_THRESHOLD  hits to move to main, default 1
 #
 # A policy object takes the queue's place. It offers the queue methods the
 # block pool uses (popleft, popleft_n, remove, append, append_n, prepend_n,
@@ -432,9 +436,268 @@ class DecayedFrequency(EvictionPolicy):
         self.f.clear()
 
 
+class SegmentedLRU(EvictionPolicy):
+    """Segmented LRU, a port of sim/policies.py SLRU (ghost=False).
+
+    Free cached blocks are in one of two LRU queues: probation (never hit
+    since they were filled) and protected (hit at least once). A freed block
+    goes to the newest end of protected if it was hit, else of probation.
+    Protected holds at most frac x (usable blocks); beyond that its oldest
+    block is demoted to probation. Victims: blocks without a hash first, then
+    the oldest of probation, then of protected. The hit count restarts when a
+    block is reused for new data.
+    """
+
+    name = "slru"
+
+    def __init__(
+        self, blocks: list[KVCacheBlock], hash_block_size: int, frac: float = 0.75
+    ):
+        super().__init__(blocks, hash_block_size)
+        if not 0.0 <= frac <= 1.0:
+            raise ValueError(f"KV_EVICT_SLRU_FRAC must be in [0, 1], got {frac}")
+        self.frac = frac
+        self.blocks = blocks
+        self.cap = int(frac * (len(blocks) - 1))  # block 0 is the null block
+        self.empty: OrderedDict[int, None] = OrderedDict(
+            (b.block_id, None) for b in blocks
+        )
+        self.prob: OrderedDict[int, None] = OrderedDict()
+        self.prot: OrderedDict[int, None] = OrderedDict()
+        self.where: dict[int, OrderedDict[int, None]] = {}
+        self.hits: dict[int, int] = {}
+        self.stats = {
+            "victims_from_empty": 0,
+            "victims_from_probation": 0,
+            "victims_from_protected": 0,
+            "demotions": 0,
+        }
+
+    @classmethod
+    def from_env(
+        cls, blocks: list[KVCacheBlock], hash_block_size: int
+    ) -> "SegmentedLRU":
+        frac = float(os.environ.get("KV_EVICT_SLRU_FRAC", "").strip() or 0.75)
+        return cls(blocks, hash_block_size, frac=frac)
+
+    def describe(self) -> str:
+        return f"slru protected_frac={self.frac:g} cap={self.cap} blocks"
+
+    def __len__(self) -> int:
+        return len(self.empty) + len(self.prob) + len(self.prot)
+
+    def pop(self) -> KVCacheBlock:
+        for name, q in (
+            ("empty", self.empty),
+            ("probation", self.prob),
+            ("protected", self.prot),
+        ):
+            if q:
+                bid = q.popitem(last=False)[0]
+                self.where.pop(bid, None)
+                self.stats["victims_from_" + name] += 1
+                return self.blocks[bid]
+        raise ValueError("No free blocks available")
+
+    def remove(self, block: KVCacheBlock) -> None:
+        q = self.where.pop(block.block_id, None)
+        del (self.empty if q is None else q)[block.block_id]
+
+    def append_n(self, blocks: list[KVCacheBlock]) -> None:
+        for b in blocks:
+            q = self.prot if self.hits.get(b.block_id, 0) > 0 else self.prob
+            q[b.block_id] = None
+            self.where[b.block_id] = q
+        while len(self.prot) > self.cap:
+            bid = self.prot.popitem(last=False)[0]
+            self.stats["demotions"] += 1
+            self.prob[bid] = None
+            self.where[bid] = self.prob
+
+    def prepend_n(self, blocks: list[KVCacheBlock]) -> None:
+        for b in reversed(blocks):
+            self.empty[b.block_id] = None
+            self.empty.move_to_end(b.block_id, last=False)
+            self.where[b.block_id] = self.empty
+
+    def iter_free_blocks(self) -> Iterator[KVCacheBlock]:
+        for q in (self.empty, self.prob, self.prot):
+            for bid in q:
+                yield self.blocks[bid]
+
+    def on_hit(self, block: KVCacheBlock) -> None:
+        self.hits[block.block_id] = self.hits.get(block.block_id, 0) + 1
+
+    def on_alloc(self, block: KVCacheBlock) -> None:
+        self.hits[block.block_id] = 0
+
+    def on_reset(self) -> None:
+        for q in (self.prob, self.prot):
+            for bid in q:
+                self.empty[bid] = None
+                self.where[bid] = self.empty
+            q.clear()
+
+
+class S3FIFO(EvictionPolicy):
+    """S3-FIFO (Yang et al., SOSP'23) adapted to a free-block pool, a port of
+    sim/policies.py S3FIFO.
+
+    Queues of free blocks: small S, main M, plus a ghost list G of hashes
+    recently evicted from S (as many as there are usable blocks). Each block
+    has a hit counter capped at 3. A freed block goes to M if it belongs to
+    M, else to S; a newly filled block belongs to M if its hash is in G.
+    Victim: from S if S holds >= 10% of the usable blocks (or M is empty),
+    else from M. Evicting from S: the oldest block moves to M if it was hit
+    at least `threshold` times, else it is evicted and its hash goes to G.
+    Evicting from M: the oldest block with hits > 0 gets another round
+    (moved to the newest end, hits - 1); the first with 0 is evicted.
+    """
+
+    name = "s3fifo"
+
+    def __init__(
+        self, blocks: list[KVCacheBlock], hash_block_size: int, threshold: int = 1
+    ):
+        super().__init__(blocks, hash_block_size)
+        if threshold < 1:
+            raise ValueError(f"KV_EVICT_S3FIFO_THRESHOLD must be >= 1, got {threshold}")
+        self.threshold = threshold
+        self.blocks = blocks
+        usable = len(blocks) - 1  # block 0 is the null block
+        self.small_cap = max(1, int(0.1 * usable))
+        self.ghost_cap = usable
+        self.empty: OrderedDict[int, None] = OrderedDict(
+            (b.block_id, None) for b in blocks
+        )
+        self.S: OrderedDict[int, None] = OrderedDict()
+        self.M: OrderedDict[int, None] = OrderedDict()
+        self.where: dict[int, OrderedDict[int, None]] = {}
+        self.main: set[int] = set()
+        self.freq: dict[int, int] = {}
+        self.ghost: OrderedDict[object, None] = OrderedDict()
+        self.stats = {
+            "victims_from_small": 0,
+            "victims_from_main": 0,
+            "moved_to_main": 0,
+            "ghost_hits": 0,
+        }
+
+    @classmethod
+    def from_env(cls, blocks: list[KVCacheBlock], hash_block_size: int) -> "S3FIFO":
+        t = int(os.environ.get("KV_EVICT_S3FIFO_THRESHOLD", "").strip() or 1)
+        return cls(blocks, hash_block_size, threshold=t)
+
+    def describe(self) -> str:
+        return (
+            f"s3fifo threshold={self.threshold} small_cap={self.small_cap} "
+            f"ghost_cap={self.ghost_cap}"
+        )
+
+    def __len__(self) -> int:
+        return len(self.empty) + len(self.S) + len(self.M)
+
+    def _evict_small(self) -> int | None:
+        while self.S:
+            bid = self.S.popitem(last=False)[0]
+            if self.freq.get(bid, 0) >= self.threshold:
+                self.M[bid] = None
+                self.where[bid] = self.M
+                self.main.add(bid)
+                self.stats["moved_to_main"] += 1
+                continue
+            del self.where[bid]
+            h = self.blocks[bid].block_hash
+            if h is not None:
+                self.ghost[h] = None
+                if len(self.ghost) > self.ghost_cap:
+                    self.ghost.popitem(last=False)
+            self.stats["victims_from_small"] += 1
+            return bid
+        return None
+
+    def _evict_main(self) -> int | None:
+        while self.M:
+            bid = next(iter(self.M))
+            f = self.freq.get(bid, 0)
+            if f > 0:
+                self.freq[bid] = f - 1
+                self.M.move_to_end(bid)
+                continue
+            del self.M[bid]
+            del self.where[bid]
+            self.main.discard(bid)
+            self.stats["victims_from_main"] += 1
+            return bid
+        return None
+
+    def pop(self) -> KVCacheBlock:
+        if self.empty:
+            bid = self.empty.popitem(last=False)[0]
+            self.where.pop(bid, None)
+            return self.blocks[bid]
+        bid = None
+        if len(self.S) >= self.small_cap or not self.M:
+            bid = self._evict_small()
+        if bid is None:
+            bid = self._evict_main()
+        if bid is None:
+            bid = self._evict_small()
+        if bid is None:
+            raise ValueError("No free blocks available")
+        return self.blocks[bid]
+
+    def remove(self, block: KVCacheBlock) -> None:
+        q = self.where.pop(block.block_id, None)
+        del (self.empty if q is None else q)[block.block_id]
+
+    def append_n(self, blocks: list[KVCacheBlock]) -> None:
+        for b in blocks:
+            q = self.M if b.block_id in self.main else self.S
+            q[b.block_id] = None
+            self.where[b.block_id] = q
+
+    def prepend_n(self, blocks: list[KVCacheBlock]) -> None:
+        for b in reversed(blocks):
+            self.empty[b.block_id] = None
+            self.empty.move_to_end(b.block_id, last=False)
+            self.where[b.block_id] = self.empty
+
+    def iter_free_blocks(self) -> Iterator[KVCacheBlock]:
+        # approximate order (S3-FIFO's real order depends on the hit counters)
+        for q in (self.empty, self.S, self.M):
+            for bid in q:
+                yield self.blocks[bid]
+
+    def on_hit(self, block: KVCacheBlock) -> None:
+        self.freq[block.block_id] = min(3, self.freq.get(block.block_id, 0) + 1)
+
+    def on_alloc(self, block: KVCacheBlock) -> None:
+        self.freq[block.block_id] = 0
+        self.main.discard(block.block_id)
+
+    def on_register(self, block: KVCacheBlock, now: float) -> None:
+        h = block.block_hash
+        if h in self.ghost:
+            del self.ghost[h]
+            self.main.add(block.block_id)
+            self.stats["ghost_hits"] += 1
+
+    def on_reset(self) -> None:
+        for q in (self.S, self.M):
+            for bid in q:
+                self.empty[bid] = None
+                self.where[bid] = self.empty
+            q.clear()
+        self.main.clear()
+        self.ghost.clear()
+
+
 POLICIES: dict[str, type[EvictionPolicy]] = {
     "lru_iface": LRUIface,
     "df": DecayedFrequency,
+    "slru": SegmentedLRU,
+    "s3fifo": S3FIFO,
 }
 
 

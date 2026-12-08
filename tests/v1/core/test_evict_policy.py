@@ -363,14 +363,16 @@ def test_df_rejects_bad_half_life(monkeypatch):
         df_manager(monkeypatch, 8, "0")
 
 
-@pytest.mark.parametrize("policy", [None, "df"])
+@pytest.mark.parametrize("policy", [None, "df", "slru", "s3fifo"])
 def test_df_keeps_the_popular_block(monkeypatch, policy):
     # 4 usable blocks. x is asked for twice, y once; then z needs 3 blocks
-    # (2 empty + 1 eviction); then x is asked for again.
-    if policy is None:
-        m = new_manager(monkeypatch, None, num_blocks=5)
-    else:
+    # (2 empty + 1 eviction); then x is asked for again. Every policy but LRU
+    # keeps x (df: higher count; slru: x was hit, so it is protected; s3fifo:
+    # x was hit, so it moves to main and y is evicted from small).
+    if policy == "df":
         m = df_manager(monkeypatch, 5)
+    else:
+        m = new_manager(monkeypatch, policy, num_blocks=5)
     x, y = one_block_prompt(100), one_block_prompt(200)
     assert run_and_free(m, "x1", x) == 0
     assert run_and_free(m, "x2", x) == BS
@@ -441,3 +443,98 @@ def test_df_random_workload_invariants(monkeypatch, half_life, queue, seed):
     assert any(t[2] > 0 for t in admits)
     pol = m.block_pool.evict_policy
     assert len(pol.heap) <= 4 * len(pol.blocks) + 1024 + 1
+
+
+# --- Phase 6.3: segmented LRU and S3-FIFO --------------------------------------
+
+
+@pytest.mark.parametrize(
+    "policy,env,expect",
+    [
+        ("slru", {}, "slru protected_frac=0.75 cap=11 blocks"),
+        ("slru", {"KV_EVICT_SLRU_FRAC": "0.5"}, "slru protected_frac=0.5 cap=7 blocks"),
+        ("s3fifo", {}, "s3fifo threshold=1 small_cap=1 ghost_cap=15"),
+        (
+            "s3fifo",
+            {"KV_EVICT_S3FIFO_THRESHOLD": "2"},
+            "s3fifo threshold=2 small_cap=1 ghost_cap=15",
+        ),
+    ],
+)
+def test_slru_s3fifo_parameters(monkeypatch, policy, env, expect):
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    m = new_manager(monkeypatch, policy, num_blocks=16)
+    assert m.block_pool.evict_policy.describe() == expect
+
+
+@pytest.mark.parametrize(
+    "policy,env",
+    [
+        ("slru", {"KV_EVICT_SLRU_FRAC": "1.5"}),
+        ("s3fifo", {"KV_EVICT_S3FIFO_THRESHOLD": "0"}),
+    ],
+)
+def test_slru_s3fifo_reject_bad_parameters(monkeypatch, policy, env):
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    with pytest.raises(ValueError):
+        new_manager(monkeypatch, policy, num_blocks=16)
+
+
+def test_slru_demotes_beyond_the_cap(monkeypatch):
+    # cap = int(0.25 * 4) = 1 protected block: of two hit blocks, the older
+    # is demoted to probation and is evicted before the newer one.
+    monkeypatch.setenv("KV_EVICT_SLRU_FRAC", "0.25")
+    m = new_manager(monkeypatch, "slru", num_blocks=5)
+    pol = m.block_pool.evict_policy
+    a, b = one_block_prompt(100), one_block_prompt(200)
+    run_and_free(m, "a1", a)
+    run_and_free(m, "a2", a)  # a hit
+    run_and_free(m, "b1", b)
+    run_and_free(m, "b2", b)  # b hit
+    assert pol.stats["demotions"] == 1
+    assert len(pol.prot) == 1
+    run_and_free(m, "z", [300] * (2 * BS) + [301])  # 1 eviction
+    assert run_and_free(m, "b3", b) == BS  # b (protected) survived
+    assert run_and_free(m, "a3", a) == 0  # a (demoted) was evicted
+
+
+def test_s3fifo_ghost_sends_recomputed_content_to_main(monkeypatch):
+    m = new_manager(monkeypatch, "s3fifo", num_blocks=5)
+    pol = m.block_pool.evict_policy
+    x, y = one_block_prompt(100), one_block_prompt(200)
+    run_and_free(m, "x1", x)
+    run_and_free(m, "x2", x)
+    run_and_free(m, "y1", y)
+    run_and_free(m, "z", [300] * (2 * BS) + [301])  # evicts y from small
+    assert pol.stats["victims_from_small"] == 1 and len(pol.ghost) == 1
+    req = make_request("y2", y, BS, sha256)
+    num_computed, blocks = admit(m, req)
+    assert num_computed == 0  # y was evicted ...
+    assert pol.stats["ghost_hits"] == 1  # ... but its hash was in the ghost list
+    assert blocks.get_block_ids()[0][0] in pol.main
+
+
+@pytest.mark.parametrize(
+    "policy,env",
+    [
+        ("slru", {}),
+        ("slru", {"KV_EVICT_SLRU_FRAC": "0.25"}),
+        ("s3fifo", {}),
+        ("s3fifo", {"KV_EVICT_S3FIFO_THRESHOLD": "2"}),
+    ],
+)
+@pytest.mark.parametrize("seed", range(3))
+def test_slru_s3fifo_random_workload_invariants(monkeypatch, policy, env, seed):
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    m = new_manager(monkeypatch, policy, num_blocks=24)
+    trace = run_workload(m, seed)  # checks the invariants after every step
+    admits = [t for t in trace if t and t[0] == "admit"]
+    assert any(t[2] > 0 for t in admits)
+    pol = m.block_pool.evict_policy
+    if policy == "slru":
+        assert len(pol.prot) <= pol.cap
+    else:
+        assert len(pol.ghost) <= pol.ghost_cap
