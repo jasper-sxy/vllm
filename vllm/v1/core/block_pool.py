@@ -348,7 +348,10 @@ class BlockPool:
                     t=ev_t,
                 )
             if self.evict_policy is not None:
-                self.evict_policy.on_register(blk, pol_t)
+                j = num_cached_blocks + i
+                self.evict_policy.on_register(
+                    blk, pol_t, block_hashes[j - 1] if j > 0 else None
+                )
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
 

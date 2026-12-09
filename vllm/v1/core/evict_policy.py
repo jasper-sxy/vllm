@@ -14,6 +14,8 @@
 #     df         decayed frequency (LRFU) with queue protection: our method
 #                  KV_EVICT_HALF_LIFE      seconds, default 30; inf = LFU
 #                  KV_EVICT_QUEUE_PROTECT  1 (default) or 0
+#                  KV_EVICT_DF_INHERIT     1 or 0 (default): a newly registered
+#                                          hash starts from its parent's time
 #     slru       segmented LRU (our midterm design)
 #                  KV_EVICT_SLRU_FRAC      protected share, default 0.75
 #     s3fifo     S3-FIFO (Yang et al., SOSP'23), adapted to a free-block pool
@@ -26,8 +28,9 @@
 #                         use; if it was free it has already been removed)
 #     on_alloc(block)     BlockPool.get_new_blocks: the block was reused for new
 #                         data (its old hash, if any, is already gone)
-#     on_register(block, now)
-#                         BlockPool.cache_full_blocks: the block got a hash
+#     on_register(block, now, parent)
+#                         BlockPool.cache_full_blocks: the block got a hash;
+#                         parent = hash of the previous block in its chain
 #     on_admit(request, num_hit_tokens, now)
 #                         KVCacheManager.allocate_slots for a waiting or
 #                         preempted request, after the capacity check passed
@@ -148,7 +151,9 @@ class EvictionPolicy:
     def on_alloc(self, block: KVCacheBlock) -> None:
         pass
 
-    def on_register(self, block: KVCacheBlock, now: float) -> None:
+    def on_register(
+        self, block: KVCacheBlock, now: float, parent: BlockHash | None = None
+    ) -> None:
         pass
 
     def on_admit(self, request: "Request", num_hit_tokens: int, now: float) -> None:
@@ -239,6 +244,12 @@ class DecayedFrequency(EvictionPolicy):
     (or leaves), the free blocks holding its prompt prefix are evicted only
     after every other free block.
 
+    Inherit (KV_EVICT_DF_INHERIT=1): a hash counted for the first time when it
+    is registered (decode blocks; the last prompt block when the prompt is a
+    multiple of the block size) starts with count 1 at its parent's time
+    instead of now. Otherwise it can outrank its parent, the parent is evicted
+    first and the child is left as an orphan no lookup can reach.
+
     Heap key: (protected, log c + lam * t, -chain position, push counter);
     the smallest is evicted. Blocks without a hash are always reused first.
     """
@@ -251,6 +262,7 @@ class DecayedFrequency(EvictionPolicy):
         hash_block_size: int,
         half_life: float = 30.0,
         queue_protect: bool = True,
+        inherit: bool = False,
     ):
         super().__init__(blocks, hash_block_size)
         half_life = float(half_life)
@@ -259,6 +271,7 @@ class DecayedFrequency(EvictionPolicy):
         self.half_life = half_life
         self.lam = 0.0 if math.isinf(half_life) else math.log(2) / half_life
         self.queue_protect = queue_protect
+        self.inherit = inherit
         self.blocks = blocks
         self.empty: OrderedDict[int, KVCacheBlock] = OrderedDict(
             (b.block_id, b) for b in blocks
@@ -283,11 +296,13 @@ class DecayedFrequency(EvictionPolicy):
             hash_block_size,
             half_life=half_life,
             queue_protect=_env_flag("KV_EVICT_QUEUE_PROTECT", True),
+            inherit=_env_flag("KV_EVICT_DF_INHERIT", False),
         )
 
     def describe(self) -> str:
         return (
             f"df half_life={self.half_life:g}s queue_protect={int(self.queue_protect)}"
+            f" inherit={int(self.inherit)}"
         )
 
     # --- counts ----------------------------------------------------------------
@@ -386,12 +401,18 @@ class DecayedFrequency(EvictionPolicy):
             yield self.blocks[tup[4]]
 
     # --- hooks -------------------------------------------------------------------
-    def on_register(self, block: KVCacheBlock, now: float) -> None:
+    def on_register(
+        self, block: KVCacheBlock, now: float, parent: BlockHash | None = None
+    ) -> None:
         assert block.block_hash is not None
         self.group_ids.add(get_group_id(block.block_hash))
         h = get_block_hash(block.block_hash)
         if h not in self.f:  # e.g. output blocks; prompt blocks counted at admit
-            self._bump(h, now)
+            pv = self.f.get(parent) if (self.inherit and parent is not None) else None
+            if pv is not None:
+                self.f[h] = (1.0, pv[1])  # never above its parent
+            else:
+                self._bump(h, now)
 
     def _release(self, request_id: str) -> list[BlockHash]:
         released = []
@@ -676,7 +697,9 @@ class S3FIFO(EvictionPolicy):
         self.freq[block.block_id] = 0
         self.main.discard(block.block_id)
 
-    def on_register(self, block: KVCacheBlock, now: float) -> None:
+    def on_register(
+        self, block: KVCacheBlock, now: float, parent: BlockHash | None = None
+    ) -> None:
         h = block.block_hash
         if h in self.ghost:
             del self.ghost[h]

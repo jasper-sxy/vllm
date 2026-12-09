@@ -24,6 +24,7 @@ from vllm.v1.core.kv_cache_utils import (
     FreeKVCacheBlockQueue,
     KVCacheBlock,
     init_none_hash,
+    make_block_hash_with_group_id,
 )
 from vllm.v1.request import RequestStatus
 
@@ -250,7 +251,7 @@ class Recorder(evict_policy.LRUIface):
     def on_alloc(self, block):
         self.calls.append(("alloc", block.block_id))
 
-    def on_register(self, block, now):
+    def on_register(self, block, now, parent=None):
         self.calls.append(("register", block.block_id))
 
     def on_admit(self, request, num_hit_tokens, now):
@@ -345,9 +346,9 @@ def run_and_free(manager, rid, prompt):
 @pytest.mark.parametrize(
     "half_life,queue,expect",
     [
-        ("", "", "df half_life=30s queue_protect=1"),
-        ("10", "0", "df half_life=10s queue_protect=0"),
-        ("inf", "1", "df half_life=infs queue_protect=1"),
+        ("", "", "df half_life=30s queue_protect=1 inherit=0"),
+        ("10", "0", "df half_life=10s queue_protect=0 inherit=0"),
+        ("inf", "1", "df half_life=infs queue_protect=1 inherit=0"),
     ],
 )
 def test_df_parameters(monkeypatch, half_life, queue, expect):
@@ -433,10 +434,14 @@ def test_df_counts_decay(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "half_life,queue", [("2", "1"), ("30", "1"), ("30", "0"), ("inf", "1")]
+    "half_life,queue",
+    [("2", "1"), ("30", "1"), ("30", "0"), ("inf", "1"), ("30i", "1")],
 )
 @pytest.mark.parametrize("seed", range(3))
 def test_df_random_workload_invariants(monkeypatch, half_life, queue, seed):
+    if half_life.endswith("i"):  # with inherit
+        monkeypatch.setenv("KV_EVICT_DF_INHERIT", "1")
+        half_life = half_life[:-1]
     m = df_manager(monkeypatch, 24, half_life, queue)
     trace = run_workload(m, seed)  # checks the invariants after every step
     admits = [t for t in trace if t and t[0] == "admit"]
@@ -538,3 +543,81 @@ def test_slru_s3fifo_random_workload_invariants(monkeypatch, policy, env, seed):
         assert len(pol.prot) <= pol.cap
     else:
         assert len(pol.ghost) <= pol.ghost_cap
+
+
+# --- Phase 6.4b: decayed frequency, children never outrank their parents -------
+
+
+def preempt_scenario(monkeypatch, policy, env=None):
+    """Two 5-token requests (block size 2) fill the 6 blocks; their third block
+    fills during decode. One more token for the first needs a block: the second
+    is preempted, its 3 blocks are freed, one of them is evicted. Returns the
+    tokens the second request hits when it comes back (vLLM's own
+    test_kv_connector_handles_preemption, without the connector)."""
+    for k, v in (env or {}).items():
+        monkeypatch.setenv(k, v)
+    if policy is None:
+        monkeypatch.delenv(evict_policy.POLICY_ENV, raising=False)
+    else:
+        monkeypatch.setenv(evict_policy.POLICY_ENV, policy)
+    m = make_kv_cache_manager(
+        make_kv_cache_config(2, 7),
+        max_model_len=64,
+        enable_caching=True,
+        hash_block_size=2,
+    )
+    rs = [
+        make_request(str(i), [10 * i + j for j in range(5)], 2, sha256)
+        for i in range(2)
+    ]
+    for r in rs:
+        m.on_request_arrival(r)
+        comp, n, _ = m.get_computed_blocks(r)
+        assert m.allocate_slots(r, 5 - n, n, comp) is not None
+        r.status = RequestStatus.RUNNING
+        r.num_computed_tokens = 5
+    for r in rs:
+        r.append_output_token_ids(1000)
+        assert m.allocate_slots(r, 1) is not None
+        r.num_computed_tokens += 1
+    r0, r1 = rs
+    r0.append_output_token_ids(1000)
+    assert m.allocate_slots(r0, 1) is None
+    m.free(r1)
+    r1.status = RequestStatus.PREEMPTED
+    r1.num_computed_tokens = 0
+    assert m.allocate_slots(r0, 1) is not None
+    return m.get_computed_blocks(r1)[1]
+
+
+@pytest.mark.parametrize(
+    "policy,env,hit",
+    [
+        (None, None, 4),
+        ("slru", None, 4),
+        ("s3fifo", None, 4),
+        ("df", None, 2),  # the decode block outranks its parent: an orphan
+        ("df", {"KV_EVICT_DF_INHERIT": "1"}, 4),
+        ("df", {"KV_EVICT_DF_INHERIT": "1", "KV_EVICT_HALF_LIFE": "inf"}, 4),
+    ],
+)
+def test_preempted_request_keeps_its_prefix(monkeypatch, policy, env, hit):
+    assert preempt_scenario(monkeypatch, policy, env) == hit
+
+
+def test_df_inherit_starts_a_new_hash_at_its_parents_time(monkeypatch):
+    monkeypatch.setenv("KV_EVICT_DF_INHERIT", "1")
+    m = df_manager(monkeypatch, 8)
+    pol = m.block_pool.evict_policy
+    parent, child, orphan = b"p" * 32, b"c" * 32, b"o" * 32
+    pol._bump(parent, 100.0)
+    pol._bump(parent, 105.0)
+    blk = KVCacheBlock(99)
+    blk.set_block_hash(make_block_hash_with_group_id(child, 0), 4)
+    pol.on_register(blk, 140.0, parent)
+    assert pol.f[child] == (1.0, 105.0)  # count 1 at the parent's time
+    assert pol._key(child) < pol._key(parent)
+    blk2 = KVCacheBlock(98)
+    blk2.set_block_hash(make_block_hash_with_group_id(orphan, 0), 4)
+    pol.on_register(blk2, 150.0, None)  # no parent known: counted now
+    assert pol.f[orphan] == (1.0, 150.0)
