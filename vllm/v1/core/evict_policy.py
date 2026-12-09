@@ -14,7 +14,7 @@
 #     df         decayed frequency (LRFU) with queue protection: our method
 #                  KV_EVICT_HALF_LIFE      seconds, default 30; inf = LFU
 #                  KV_EVICT_QUEUE_PROTECT  1 (default) or 0
-#                  KV_EVICT_DF_INHERIT     1 or 0 (default): a newly registered
+#                  KV_EVICT_DF_INHERIT     1 (default) or 0: a newly registered
 #                                          hash starts from its parent's time
 #     slru       segmented LRU (our midterm design)
 #                  KV_EVICT_SLRU_FRAC      protected share, default 0.75
@@ -244,10 +244,10 @@ class DecayedFrequency(EvictionPolicy):
     (or leaves), the free blocks holding its prompt prefix are evicted only
     after every other free block.
 
-    Inherit (KV_EVICT_DF_INHERIT=1): a hash counted for the first time when it
-    is registered (decode blocks; the last prompt block when the prompt is a
-    multiple of the block size) starts with count 1 at its parent's time
-    instead of now. Otherwise it can outrank its parent, the parent is evicted
+    Inherit (KV_EVICT_DF_INHERIT=1, the default): a hash counted for the first
+    time when it is registered (decode blocks; the last prompt block when the
+    prompt is a multiple of the block size) starts with count 1 at its parent's
+    time instead of now. Otherwise it can outrank its parent, the parent is evicted
     first and the child is left as an orphan no lookup can reach.
 
     Heap key: (protected, log c + lam * t, -chain position, push counter);
@@ -262,7 +262,7 @@ class DecayedFrequency(EvictionPolicy):
         hash_block_size: int,
         half_life: float = 30.0,
         queue_protect: bool = True,
-        inherit: bool = False,
+        inherit: bool = True,
     ):
         super().__init__(blocks, hash_block_size)
         half_life = float(half_life)
@@ -296,7 +296,7 @@ class DecayedFrequency(EvictionPolicy):
             hash_block_size,
             half_life=half_life,
             queue_protect=_env_flag("KV_EVICT_QUEUE_PROTECT", True),
-            inherit=_env_flag("KV_EVICT_DF_INHERIT", False),
+            inherit=_env_flag("KV_EVICT_DF_INHERIT", True),
         )
 
     def describe(self) -> str:

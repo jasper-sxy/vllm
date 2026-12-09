@@ -346,9 +346,9 @@ def run_and_free(manager, rid, prompt):
 @pytest.mark.parametrize(
     "half_life,queue,expect",
     [
-        ("", "", "df half_life=30s queue_protect=1 inherit=0"),
-        ("10", "0", "df half_life=10s queue_protect=0 inherit=0"),
-        ("inf", "1", "df half_life=infs queue_protect=1 inherit=0"),
+        ("", "", "df half_life=30s queue_protect=1 inherit=1"),
+        ("10", "0", "df half_life=10s queue_protect=0 inherit=1"),
+        ("inf", "1", "df half_life=infs queue_protect=1 inherit=1"),
     ],
 )
 def test_df_parameters(monkeypatch, half_life, queue, expect):
@@ -435,12 +435,12 @@ def test_df_counts_decay(monkeypatch):
 
 @pytest.mark.parametrize(
     "half_life,queue",
-    [("2", "1"), ("30", "1"), ("30", "0"), ("inf", "1"), ("30i", "1")],
+    [("2", "1"), ("30", "1"), ("30", "0"), ("inf", "1"), ("30n", "1")],
 )
 @pytest.mark.parametrize("seed", range(3))
 def test_df_random_workload_invariants(monkeypatch, half_life, queue, seed):
-    if half_life.endswith("i"):  # with inherit
-        monkeypatch.setenv("KV_EVICT_DF_INHERIT", "1")
+    if half_life.endswith("n"):  # without inherit
+        monkeypatch.setenv("KV_EVICT_DF_INHERIT", "0")
         half_life = half_life[:-1]
     m = df_manager(monkeypatch, 24, half_life, queue)
     trace = run_workload(m, seed)  # checks the invariants after every step
@@ -596,7 +596,9 @@ def preempt_scenario(monkeypatch, policy, env=None):
         (None, None, 4),
         ("slru", None, 4),
         ("s3fifo", None, 4),
-        ("df", None, 2),  # the decode block outranks its parent: an orphan
+        ("df", None, 4),  # inherit is the default
+        # without inherit the decode block outranks its parent: an orphan
+        ("df", {"KV_EVICT_DF_INHERIT": "0"}, 2),
         ("df", {"KV_EVICT_DF_INHERIT": "1"}, 4),
         ("df", {"KV_EVICT_DF_INHERIT": "1", "KV_EVICT_HALF_LIFE": "inf"}, 4),
     ],
